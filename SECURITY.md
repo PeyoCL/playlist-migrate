@@ -8,10 +8,10 @@
 
 Only the latest release / main branch receives security updates.
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 1.x / `main` | :white_check_mark: |
-| < 1.0   | :x:                |
+| Version        | Python   | Supported          |
+| -------------- | -------- | ------------------ |
+| `0.4.x` / `main` | 3.15+    | :white_check_mark: |
+| `< 0.4`        | 3.14     | :x:                |
 
 ---
 
