@@ -85,12 +85,9 @@ def text_similarity(a: str, b: str) -> float:
 
     ta = set(na.split())
     tb = set(nb.split())
-    if ta and tb:
-        overlap = len(ta & tb) / len(ta | tb)
-        seq = SequenceMatcher(None, na, nb).ratio()
-        return max(overlap, seq)
-
-    return SequenceMatcher(None, na, nb).ratio()
+    overlap = len(ta & tb) / len(ta | tb)
+    seq = SequenceMatcher(None, na, nb).ratio()
+    return max(overlap, seq)
 
 
 _DURATION_SCORE_THRESHOLDS: tuple[tuple[int, float], ...] = (
