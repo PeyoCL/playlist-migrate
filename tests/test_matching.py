@@ -61,6 +61,13 @@ class TestTextSimilarity:
         score = text_similarity("Bohemian Rhapsody", "Twinkle Twinkle Little Star")
         assert score < 0.20
 
+    def test_empty_string_returns_zero(self) -> None:
+        assert text_similarity("", "Bohemian Rhapsody") == 0.0
+        assert text_similarity("Bohemian Rhapsody", "") == 0.0
+
+    def test_substring_containment_proportional_score(self) -> None:
+        assert text_similarity("abc", "abcdef") == pytest.approx(0.925)
+
 
 class TestScoreCandidate:
     def test_exact_match_high_score(self) -> None:
@@ -119,3 +126,43 @@ class TestScoreCandidate:
             candidate_duration_seconds=232,
         )
         assert score >= 0.85
+
+    def test_no_target_artists_uses_neutral_artist_score(self) -> None:
+        score = score_candidate(
+            candidate_title="Track One",
+            candidate_artists=["Someone"],
+            target_title="Track One",
+            target_artists=[],
+        )
+        assert score == pytest.approx(0.55 + (0.5 * 0.35) + 0.10)
+
+    def test_punctuation_only_artist_does_not_match_via_substring(self) -> None:
+        score = score_candidate(
+            candidate_title="Track One",
+            candidate_artists=["Other"],
+            target_title="Track One",
+            target_artists=["!!!"],
+        )
+        assert score == 0.0
+
+    @pytest.mark.parametrize(
+        ("target_ms", "cand_sec", "expected_dur_score"),
+        [
+            (0, 180, 1.0),
+            (180_000, 0, 1.0),
+            (100_000, 115, 1.0),
+            (100_000, 140, 0.9),
+            (100_000, 190, 0.7),
+            (100_000, 250, 0.4),
+        ],
+    )
+    def test_duration_score_thresholds(self, target_ms: int, cand_sec: int, expected_dur_score: float) -> None:
+        score = score_candidate(
+            candidate_title="Exact Song",
+            candidate_artists=["Exact Artist"],
+            target_title="Exact Song",
+            target_artists=["Exact Artist"],
+            target_duration_ms=target_ms,
+            candidate_duration_seconds=cand_sec,
+        )
+        assert score == pytest.approx(0.55 + 0.35 + (expected_dur_score * 0.10))

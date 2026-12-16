@@ -24,6 +24,7 @@ import base64
 import logging
 import os
 import re
+from collections.abc import Callable
 
 import requests
 import spotipy
@@ -161,6 +162,41 @@ class SpotifyClient:
     # Read operations
     # ------------------------------------------------------------------
 
+    def _paginate_items(
+        self,
+        fetch_page: Callable[[int], dict],
+        on_error: Callable[[int, Exception], None] | None = None,
+    ) -> list[dict]:
+        """Collect all items from a paginated Spotify endpoint."""
+        all_items: list[dict] = []
+        offset = 0
+        while True:
+            try:
+                page = fetch_page(offset)
+            except Exception as err:
+                if on_error is None:
+                    raise
+                on_error(offset, err)
+                break
+            items = page.get("items", [])
+            if not items:
+                break
+            all_items.extend(items)
+            offset += len(items)
+            if offset >= (page.get("total") or 0):
+                break
+        return all_items
+
+    def _parse_playlist_items(self, items: list[dict]) -> list[Track]:
+        """Parse a list of Spotify playlist/saved-track wrapper dicts into Tracks."""
+        tracks: list[Track] = []
+        for item in items:
+            raw_track = item.get("track") or item.get("item")
+            parsed = self._parse_track(raw_track)
+            if parsed:
+                tracks.append(parsed)
+        return tracks
+
     def get_playlist(self, url_or_id: str) -> Playlist:
         """Fetch a full Spotify playlist including all tracks (handles pagination).
 
@@ -185,35 +221,16 @@ class SpotifyClient:
         images = raw.get("images", [])
         cover_url = images[0].get("url") if images else None
 
-        tracks: list[Track] = []
-        offset, limit = 0, 100
-
-        while True:
-            try:
-                page = self.sp.playlist_items(
-                    playlist_id,
-                    limit=limit,
-                    offset=offset,
-                    additional_types=("track",),
-                )
-            except Exception as err:
-                logger.error("Failed to fetch tracks at offset %d: %s", offset, err)
-                break
-
-            items = page.get("items", [])
-            if not items:
-                break
-
-            for item in items:
-                # Spotify API may wrap the track under 'track' or 'item'
-                raw_track = item.get("track") or item.get("item")
-                parsed = self._parse_track(raw_track)
-                if parsed:
-                    tracks.append(parsed)
-
-            offset += len(items)
-            if offset >= (page.get("total") or 0):
-                break
+        items = self._paginate_items(
+            lambda offset: self.sp.playlist_items(
+                playlist_id,
+                limit=100,
+                offset=offset,
+                additional_types=("track",),
+            ),
+            on_error=lambda offset, err: logger.error("Failed to fetch tracks at offset %d: %s", offset, err),
+        )
+        tracks = self._parse_playlist_items(items)
 
         logger.info("Loaded %d tracks from Spotify playlist '%s'.", len(tracks), name)
         return Playlist(
@@ -240,28 +257,14 @@ class SpotifyClient:
         if not self.sp:
             raise SpotifyAuthError("Spotify client is not authenticated.")
 
-        tracks: list[Track] = []
-        offset, limit = 0, 50
-
-        while True:
+        def _fetch_page(offset: int) -> dict:
             try:
-                page = self.sp.current_user_saved_tracks(limit=limit, offset=offset)
+                return self.sp.current_user_saved_tracks(limit=50, offset=offset)
             except Exception as err:
                 raise LikedSongsFetchError(f"Failed to fetch Spotify liked songs at offset {offset}: {err}") from err
 
-            items = page.get("items", [])
-            if not items:
-                break
-
-            for item in items:
-                raw_track = item.get("track") or item.get("item")
-                parsed = self._parse_track(raw_track)
-                if parsed:
-                    tracks.append(parsed)
-
-            offset += len(items)
-            if offset >= (page.get("total") or 0):
-                break
+        items = self._paginate_items(_fetch_page)
+        tracks = self._parse_playlist_items(items)
 
         logger.info("Loaded %d liked songs from Spotify.", len(tracks))
         return Playlist(
@@ -288,31 +291,15 @@ class SpotifyClient:
         if not self.sp:
             return None
 
-        offset, limit = 0, 50
-        while True:
-            try:
-                page = self.sp.current_user_playlists(limit=limit, offset=offset)
-            except Exception as err:
-                logger.warning("Could not list Spotify playlists: %s", err)
-                break
-
-            items = page.get("items", [])
-            if not items:
-                break
-
-            for item in items:
-                if (item.get("name") or "").strip().lower() == name.strip().lower():
-                    logger.info(
-                        "Found existing Spotify playlist '%s' (ID: %s).",
-                        name,
-                        item["id"],
-                    )
-                    # Return fully loaded playlist
-                    return self.get_playlist(item["id"])
-
-            offset += len(items)
-            if offset >= (page.get("total") or 0):
-                break
+        target_name = name.strip().lower()
+        items = self._paginate_items(
+            lambda offset: self.sp.current_user_playlists(limit=50, offset=offset),
+            on_error=lambda _offset, err: logger.warning("Could not list Spotify playlists: %s", err),
+        )
+        for item in items:
+            if (item.get("name") or "").strip().lower() == target_name:
+                logger.info("Found existing Spotify playlist '%s' (ID: %s).", name, item["id"])
+                return self.get_playlist(item["id"])
 
         return None
 
@@ -320,65 +307,36 @@ class SpotifyClient:
     # Search (used when migrating YTMusic → Spotify)
     # ------------------------------------------------------------------
 
-    def search_track(self, track: Track) -> str | None:
-        """Search Spotify for a track and return its URI, or None.
+    @staticmethod
+    def _evaluate_search_results(results: dict, track: Track) -> tuple[str | None, float]:
+        items = results.get("tracks", {}).get("items", [])
+        best_uri: str | None = None
+        best_score = 0.0
+        for item in items:
+            uri = item.get("uri")
+            if not uri:
+                continue
+            c_title = item.get("name") or ""
+            c_artists = [a.get("name", "") for a in item.get("artists", []) if a.get("name")]
+            c_dur_ms = item.get("duration_ms", 0)
+            score = score_candidate(
+                candidate_title=c_title,
+                candidate_artists=c_artists,
+                target_title=track.title,
+                target_artists=track.artists,
+                target_duration_ms=track.duration_ms,
+                candidate_duration_seconds=int(c_dur_ms / 1000) if c_dur_ms else 0,
+            )
+            if score > best_score:
+                best_score = score
+                best_uri = uri
+        return best_uri, best_score
 
-        Uses a multi-tiered search and candidate scoring strategy:
-          1. Search by ISRC (structured lookup).
-          2. Search by cleaned "artist:X track:Y" query.
-          3. Search by cleaned "Artist Track" query.
-          4. Search by cleaned Title.
-
-        Args:
-            track: :class:`Track` to search for.
-
-        Returns:
-            Spotify track URI (``spotify:track:<id>``) if found, else None.
-        """
-        if not self.sp:
-            return None
-
+    @staticmethod
+    def _build_search_queries(track: Track) -> list[str]:
         clean_title = clean_track_title(track.title)
         primary_artist = track.artists[0] if track.artists else ""
-
-        def _evaluate_results(results: dict) -> tuple[str | None, float]:
-            items = results.get("tracks", {}).get("items", [])
-            best_uri: str | None = None
-            best_score = 0.0
-            for item in items:
-                uri = item.get("uri")
-                if not uri:
-                    continue
-                c_title = item.get("name") or ""
-                c_artists = [a.get("name", "") for a in item.get("artists", []) if a.get("name")]
-                c_dur_ms = item.get("duration_ms", 0)
-
-                score = score_candidate(
-                    candidate_title=c_title,
-                    candidate_artists=c_artists,
-                    target_title=track.title,
-                    target_artists=track.artists,
-                    target_duration_ms=track.duration_ms,
-                    candidate_duration_seconds=int(c_dur_ms / 1000) if c_dur_ms else 0,
-                )
-                if score > best_score:
-                    best_score = score
-                    best_uri = uri
-            return best_uri, best_score
-
-        # Strategy 1: ISRC lookup (most accurate cross-platform identifier)
-        if track.isrc:
-            try:
-                results = self.sp.search(q=f"isrc:{track.isrc}", type="track", limit=5)
-                uri, score = _evaluate_results(results)
-                if uri and score >= 0.60:
-                    logger.debug("Matched '%s' on Spotify via verified ISRC (%s).", track.title, track.isrc)
-                    return uri
-            except Exception as err:
-                logger.debug("Spotify ISRC search failed for %s: %s", track.isrc, err)
-
-        # Strategy 2: Multi-query searches with scoring
-        queries = []
+        queries: list[str] = []
         if primary_artist and clean_title:
             queries.append(f'artist:"{primary_artist}" track:"{clean_title}"')
             queries.append(f"{primary_artist} {clean_title}")
@@ -386,18 +344,40 @@ class SpotifyClient:
             queries.append(f"{track.artist_name} {track.title}")
         if clean_title:
             queries.append(clean_title)
+        return queries
+
+    def _search_by_isrc(self, track: Track) -> str | None:
+        if not track.isrc:
+            return None
+        try:
+            results = self.sp.search(q=f"isrc:{track.isrc}", type="track", limit=5)
+            uri, score = self._evaluate_search_results(results, track)
+            if uri and score >= 0.60:
+                logger.debug("Matched '%s' on Spotify via verified ISRC (%s).", track.title, track.isrc)
+                return uri
+        except Exception as err:
+            logger.debug("Spotify ISRC search failed for %s: %s", track.isrc, err)
+        return None
+
+    def search_track(self, track: Track) -> str | None:
+        """Search Spotify for a track and return its URI, or None."""
+        if not self.sp:
+            return None
+
+        isrc_match = self._search_by_isrc(track)
+        if isrc_match:
+            return isrc_match
 
         best_overall_uri: str | None = None
         best_overall_score = 0.0
 
-        for query_str in queries:
+        for query_str in self._build_search_queries(track):
             try:
                 results = self.sp.search(q=query_str, type="track", limit=5)
-                uri, score = _evaluate_results(results)
+                uri, score = self._evaluate_search_results(results, track)
                 if score > best_overall_score:
                     best_overall_score = score
                     best_overall_uri = uri
-
                 if best_overall_score >= 0.80:
                     logger.debug("Matched '%s' on Spotify via '%s' (score=%.2f).", track.title, query_str, score)
                     return best_overall_uri

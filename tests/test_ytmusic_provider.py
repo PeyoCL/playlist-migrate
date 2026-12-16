@@ -318,3 +318,36 @@ class TestYTMusicWriteOperations:
 
         client.clear_playlist("PL_EMPTY")
         mock_yt.remove_playlist_items.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("duration_str", "target_ms", "expected_vid"),
+        [
+            ("3:45", 225_000, "vid_mmss"),
+            ("1:02:03", 3723_000, "vid_hhmmss"),
+            ("bad:dur", 200_000, "vid_bad"),
+            ("1:2:3:4", 200_000, "vid_extra"),
+        ],
+    )
+    def test_search_track_parses_duration_strings(
+        self,
+        ytmusic_client_mocked: tuple[YTMusicClient, MagicMock],
+        duration_str: str,
+        target_ms: int,
+        expected_vid: str,
+    ) -> None:
+        client, mock_yt = ytmusic_client_mocked
+        mock_yt.search.return_value = [
+            {
+                "videoId": expected_vid,
+                "title": "Duration Song",
+                "artists": [{"name": "Duration Artist"}],
+                "duration": duration_str,
+            }
+        ]
+        track = Track(
+            title="Duration Song",
+            artists=["Duration Artist"],
+            album="Album",
+            duration_ms=target_ms,
+        )
+        assert client.search_track(track) == expected_vid
