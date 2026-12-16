@@ -84,9 +84,8 @@ asyncio_mode = "strict"
 # ---------------------------------------------------------------------------
 [tool.coverage.run]
 source = ["playlist_migrate"]
-# Exclude CLI entry-point shims that have no testable logic.
+# Exclude CLI entry-point shim that has no testable logic.
 omit = [
-    "playlist_migrate/cli.py",
     "playlist_migrate/__main__.py",
 ]
 
