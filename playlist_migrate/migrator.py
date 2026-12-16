@@ -59,9 +59,7 @@ class PlaylistMigrator:
         return source_provider.get_playlist(playlist_identifier), f"{source_id.title()} → {target_id.title()}"
 
     @staticmethod
-    def _collect_existing_keys(
-        existing_pl: Playlist | None, target_id: str
-    ) -> tuple[set[str], set[str], set[str]]:
+    def _collect_existing_keys(existing_pl: Playlist | None, target_id: str) -> tuple[set[str], set[str], set[str]]:
         existing_ids: set[str] = set()
         existing_isrcs: set[str] = set()
         existing_names: set[str] = set()
