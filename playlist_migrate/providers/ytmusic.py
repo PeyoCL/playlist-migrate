@@ -201,84 +201,52 @@ class YTMusicClient:
     # Read operations (used when migrating Spotify → YTMusic)
     # ------------------------------------------------------------------
 
-    def search_track(self, track: Track) -> str | None:
-        """Search YouTube Music for a track and return its video ID.
+    @staticmethod
+    def _parse_duration_seconds(item: dict) -> int:
+        """Extract track duration in seconds from a YTMusic result item."""
+        if item.get("duration_seconds"):
+            return int(item["duration_seconds"])
+        raw_duration = item.get("duration")
+        if not raw_duration:
+            return 0
+        parts = str(raw_duration).split(":")
+        if len(parts) not in (2, 3):
+            return 0
+        try:
+            total = 0
+            for part in parts:
+                total = total * 60 + int(part)
+            return total
+        except ValueError:
+            return 0
 
-        Uses an intelligent multi-stage search and candidate scoring strategy:
-          1. ISRC search with validation (verifies title and artist match).
-          2. Cleaned "Artist - Title" search (filters "songs").
-          3. "Artist Title" search (filters "songs").
-          4. Video / Community audio search fallback for unindexed/special tracks.
-          5. Title fallback search with artist verification.
+    @classmethod
+    def _evaluate_search_results(cls, results: list, track: Track) -> tuple[str | None, float]:
+        best_vid: str | None = None
+        best_score = 0.0
+        for item in results:
+            vid = item.get("videoId")
+            if not vid:
+                continue
+            c_title = item.get("title") or ""
+            c_artists = [a.get("name", "") for a in item.get("artists", []) if isinstance(a, dict) and a.get("name")]
+            score = score_candidate(
+                candidate_title=c_title,
+                candidate_artists=c_artists,
+                target_title=track.title,
+                target_artists=track.artists,
+                target_duration_ms=track.duration_ms,
+                candidate_duration_seconds=cls._parse_duration_seconds(item),
+            )
+            if score > best_score:
+                best_score = score
+                best_vid = vid
+        return best_vid, best_score
 
-        Args:
-            track: :class:`Track` to look up.
-
-        Returns:
-            YouTube Music video ID if confident match found, otherwise ``None``.
-        """
-        if not self.ytmusic:
-            return None
-
+    @staticmethod
+    def _build_search_queries(track: Track) -> list[tuple[str, str | None]]:
         clean_title = clean_track_title(track.title)
         primary_artist = track.artists[0] if track.artists else ""
-
-        def _evaluate_results(results: list) -> tuple[str | None, float]:
-            best_vid: str | None = None
-            best_score = 0.0
-            for item in results:
-                vid = item.get("videoId")
-                if not vid:
-                    continue
-                c_title = item.get("title") or ""
-                c_artists = [
-                    a.get("name", "") for a in item.get("artists", []) if isinstance(a, dict) and a.get("name")
-                ]
-                c_dur_sec = item.get("duration_seconds")
-                if not c_dur_sec and item.get("duration"):
-                    parts = str(item.get("duration")).split(":")
-                    if len(parts) == 2:
-                        try:
-                            c_dur_sec = int(parts[0]) * 60 + int(parts[1])
-                        except ValueError:
-                            c_dur_sec = 0
-                    elif len(parts) == 3:
-                        try:
-                            c_dur_sec = int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
-                        except ValueError:
-                            c_dur_sec = 0
-
-                score = score_candidate(
-                    candidate_title=c_title,
-                    candidate_artists=c_artists,
-                    target_title=track.title,
-                    target_artists=track.artists,
-                    target_duration_ms=track.duration_ms,
-                    candidate_duration_seconds=c_dur_sec or 0,
-                )
-                if score > best_score:
-                    best_score = score
-                    best_vid = vid
-
-            return best_vid, best_score
-
-        # Strategy 1: ISRC lookup with strict validation
-        if track.isrc:
-            try:
-                results = self.ytmusic.search(query=track.isrc, filter="songs")
-                vid, score = _evaluate_results(results)
-                if vid and score >= 0.65:
-                    logger.debug(
-                        "Matched '%s' on YTMusic via verified ISRC (%s, score=%.2f).",
-                        track.title,
-                        track.isrc,
-                        score,
-                    )
-                    return vid
-            except Exception as err:
-                logger.debug("YTMusic ISRC search failed for %s: %s", track.isrc, err)
-
-        # Strategy 2: Cleaned query searches
         queries: list[tuple[str, str | None]] = []
         if primary_artist and clean_title:
             queries.append((f"{primary_artist} - {clean_title}", "songs"))
@@ -286,39 +254,63 @@ class YTMusicClient:
         if track.artist_name and track.title:
             queries.append((f"{track.artist_name} {track.title}", "songs"))
         if primary_artist and clean_title:
-            queries.append((f"{primary_artist} - {clean_title}", None))  # Video search
+            queries.append((f"{primary_artist} - {clean_title}", None))
         if clean_title:
             queries.append((f"{clean_title} {primary_artist}".strip(), None))
+        return queries
 
-        best_overall_vid: str | None = None
-        best_overall_score = 0.0
+    def _search_by_isrc(self, track: Track) -> str | None:
+        if not track.isrc or not self.ytmusic:
+            return None
+        try:
+            results = self.ytmusic.search(query=track.isrc, filter="songs")
+            vid, score = self._evaluate_search_results(results, track)
+            if vid and score >= 0.65:
+                logger.debug(
+                    "Matched '%s' on YTMusic via verified ISRC (%s, score=%.2f).",
+                    track.title,
+                    track.isrc,
+                    score,
+                )
+                return vid
+        except Exception as err:
+            logger.debug("YTMusic ISRC search failed for %s: %s", track.isrc, err)
+        return None
 
-        for query_str, filter_type in queries:
+    def _run_search_queries(self, track: Track) -> tuple[str | None, float]:
+        assert self.ytmusic is not None
+        best_vid: str | None = None
+        best_score = 0.0
+        for query_str, filter_type in self._build_search_queries(track):
             try:
-                if filter_type:
-                    results = self.ytmusic.search(query=query_str, filter=filter_type)
-                else:
-                    results = self.ytmusic.search(query=query_str)
-
-                vid, score = _evaluate_results(results)
-                if score > best_overall_score:
-                    best_overall_score = score
-                    best_overall_vid = vid
-
-                # High confidence early exit
-                if best_overall_score >= 0.80:
+                results = (
+                    self.ytmusic.search(query=query_str, filter=filter_type)
+                    if filter_type
+                    else self.ytmusic.search(query=query_str)
+                )
+                vid, score = self._evaluate_search_results(results, track)
+                if score > best_score:
+                    best_score = score
+                    best_vid = vid
+                if best_score >= 0.80:
                     logger.debug("Matched '%s' on YTMusic via '%s' (score=%.2f).", track.title, query_str, score)
-                    return best_overall_vid
+                    return best_vid, best_score
             except Exception as err:
                 logger.debug("YTMusic query '%s' failed: %s", query_str, err)
+        return best_vid, best_score
 
-        # Threshold acceptance
+    def search_track(self, track: Track) -> str | None:
+        """Search YouTube Music for a track and return its video ID."""
+        if not self.ytmusic:
+            return None
+
+        isrc_match = self._search_by_isrc(track)
+        if isrc_match:
+            return isrc_match
+
+        best_overall_vid, best_overall_score = self._run_search_queries(track)
         if best_overall_vid and best_overall_score >= 0.60:
-            logger.debug(
-                "Matched '%s' on YTMusic with candidate score=%.2f.",
-                track.title,
-                best_overall_score,
-            )
+            logger.debug("Matched '%s' on YTMusic with candidate score=%.2f.", track.title, best_overall_score)
             return best_overall_vid
 
         logger.warning(
@@ -333,20 +325,39 @@ class YTMusicClient:
     # Read operations (used when migrating YTMusic → Spotify)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _parse_single_track(item: dict, fallback_artists: list[str] | None = None) -> Track | None:
+        """Convert a single raw YTMusic track dict into a Track model, or None if untitled."""
+        title = item.get("title")
+        if not title:
+            return None
+        artists_raw = item.get("artists") or []
+        artists = [a.get("name", "") for a in artists_raw if a.get("name")]
+        if not artists and fallback_artists is not None:
+            artists = list(fallback_artists)
+        album_info = item.get("album") or {}
+        album = album_info.get("name", "Unknown Album") if isinstance(album_info, dict) else "Unknown Album"
+        duration_seconds = item.get("duration_seconds") or 0
+        return Track(
+            title=title,
+            artists=artists,
+            album=album,
+            duration_ms=int(duration_seconds) * 1000,
+            video_id=item.get("videoId"),
+        )
+
+    @classmethod
+    def _parse_playlist_tracks(cls, raw_tracks: list[dict], fallback_artists: list[str] | None = None) -> list[Track]:
+        """Convert raw YTMusic playlist/liked-songs track dicts into Track models."""
+        tracks: list[Track] = []
+        for item in raw_tracks:
+            parsed = cls._parse_single_track(item, fallback_artists=fallback_artists)
+            if parsed is not None:
+                tracks.append(parsed)
+        return tracks
+
     def get_playlist(self, playlist_id: str) -> Playlist:
-        """Fetch a YouTube Music playlist with all its tracks.
-
-        Handles pagination automatically for large playlists.
-
-        Args:
-            playlist_id: YouTube Music playlist ID (starts with ``PL``).
-
-        Returns:
-            :class:`Playlist` populated with all available tracks.
-
-        Raises:
-            RuntimeError: If the playlist cannot be fetched.
-        """
+        """Fetch a YouTube Music playlist with all its tracks."""
         if not self.ytmusic:
             raise YTMusicAuthError("YTMusic client is not initialized. Run setup-auth first.")
 
@@ -357,34 +368,9 @@ class YTMusicClient:
 
         name = raw.get("title", "Migrated Playlist")
         description = raw.get("description", "") or "Migrated from YouTube Music"
-
         thumbnails = raw.get("thumbnails", [])
         cover_url = thumbnails[-1].get("url") if thumbnails else None
-
-        tracks: list[Track] = []
-        for item in raw.get("tracks", []):
-            title = item.get("title")
-            if not title:
-                continue
-
-            artists_raw = item.get("artists") or []
-            artists = [a.get("name", "") for a in artists_raw if a.get("name")]
-
-            album_info = item.get("album") or {}
-            album = album_info.get("name", "Unknown Album")
-
-            duration_seconds = item.get("duration_seconds") or 0
-            video_id = item.get("videoId")
-
-            tracks.append(
-                Track(
-                    title=title,
-                    artists=artists,
-                    album=album,
-                    duration_ms=int(duration_seconds) * 1000,
-                    video_id=video_id,
-                )
-            )
+        tracks = self._parse_playlist_tracks(raw.get("tracks", []))
 
         logger.info("Loaded %d tracks from YTMusic playlist '%s'.", len(tracks), name)
         return Playlist(
@@ -397,17 +383,7 @@ class YTMusicClient:
         )
 
     def get_liked_songs(self) -> Playlist:
-        """Fetch the authenticated user's liked / favorite songs from YouTube Music.
-
-        Uses the 'LM' (Liked Music) playlist in YouTube Music.
-
-        Returns:
-            :class:`Playlist` populated with all liked tracks.
-
-        Raises:
-            YTMusicAuthError: If client is not initialized.
-            LikedSongsFetchError: If fetching fails.
-        """
+        """Fetch the authenticated user's liked / favorite songs from YouTube Music."""
         if not self.ytmusic:
             raise YTMusicAuthError("YTMusic client is not initialized. Run setup-auth first.")
 
@@ -420,29 +396,7 @@ class YTMusicClient:
         description = raw.get("description", "") or "Liked Music from YouTube Music"
         thumbnails = raw.get("thumbnails", [])
         cover_url = thumbnails[-1].get("url") if thumbnails else None
-
-        tracks: list[Track] = []
-        for item in raw.get("tracks", []):
-            title = item.get("title")
-            if not title:
-                continue
-
-            artists = [a.get("name", "") for a in item.get("artists", []) if a.get("name")]
-            album_info = item.get("album") or {}
-            album = album_info.get("name", "Unknown Album") if isinstance(album_info, dict) else "Unknown Album"
-
-            duration_seconds = item.get("duration_seconds") or 0
-            video_id = item.get("videoId")
-
-            tracks.append(
-                Track(
-                    title=title,
-                    artists=artists or ["Unknown Artist"],
-                    album=album,
-                    duration_ms=int(duration_seconds) * 1000,
-                    video_id=video_id,
-                )
-            )
+        tracks = self._parse_playlist_tracks(raw.get("tracks", []), fallback_artists=["Unknown Artist"])
 
         logger.info("Loaded %d liked songs from YouTube Music.", len(tracks))
         return Playlist(
