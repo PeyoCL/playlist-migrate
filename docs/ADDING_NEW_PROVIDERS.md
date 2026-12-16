@@ -184,7 +184,7 @@ def search_track(self, track: Track) -> str | None:
 
 ## 2. Registrar el Proveedor en la CLI
 
-Edita [`playlist_migrate/cli.py`](../playlist_migrate/cli.py) en la función `main()` para reconocer el nuevo proveedor:
+Edita [`playlist_migrate/cli.py`](../playlist_migrate/cli.py) para registrar las opciones y la instanciación del nuevo proveedor:
 
 ### 2a. Añadir al argumento `choices`
 
@@ -207,8 +207,8 @@ p.add_argument(
 ### 2b. Instanciar el cliente
 
 ```python
-# En main():
-if "myservice" in (args.source, args.target):
+# En _init_providers():
+if "myservice" in platforms:
     from playlist_migrate.providers.your_service import YourServiceClient
 
     providers["myservice"] = YourServiceClient(api_key=os.getenv("MY_SERVICE_API_KEY"))
@@ -298,7 +298,7 @@ Finalmente, añade el nuevo proveedor a la tabla de la sección **"Servicios Dis
 [ ] Excepciones del proyecto (NetworkError, RateLimitError) en llamadas externas
 [ ] Decorator @with_retries en métodos con llamadas a APIs externas
 [ ] choices en --source y --target actualizados en cli.py
-[ ] Instanciación del cliente en main() de cli.py
+[ ] Instanciación del cliente en _init_providers() de cli.py
 [ ] Fixture mock_<servicio> añadida en tests/conftest.py
 [ ] Tests unitarios mockeados en tests/test_<servicio>_provider.py
 [ ] Documentación en docs/providers/<SERVICIO>.md

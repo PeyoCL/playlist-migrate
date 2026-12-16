@@ -7,7 +7,7 @@
 ### 🎵 Migración directa, extensible y bidireccional de playlists entre plataformas de música.
 
 [![CI](https://github.com/PeyoCL/playlist-migrate/actions/workflows/ci.yml/badge.svg)](https://github.com/PeyoCL/playlist-migrate/actions/workflows/ci.yml)
-[![Python 3.14+](https://img.shields.io/badge/python-3.14+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.15+](https://img.shields.io/badge/python-3.15+-blue.svg)](https://www.python.org/downloads/)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 [![Security: Bandit](https://img.shields.io/badge/security-bandit-yellow.svg)](https://github.com/PyCQA/bandit)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](https://opensource.org/licenses/MIT)
@@ -94,7 +94,7 @@ playlist-migrate/
 
 ## 🛠️ Requisitos
 
-- **Python 3.14+**
+- **Python 3.15+**
 - **[uv](https://github.com/astral-sh/uv)** — gestor de dependencias moderno y ultrarrápido
 
 ---
@@ -109,7 +109,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 git clone https://github.com/PeyoCL/playlist-migrate.git
 cd playlist-migrate
 
-# 3. Instalar dependencias con Python 3.14
+# 3. Instalar dependencias con Python 3.15
 uv sync
 ```
 
