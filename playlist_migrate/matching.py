@@ -93,6 +93,62 @@ def text_similarity(a: str, b: str) -> float:
     return SequenceMatcher(None, na, nb).ratio()
 
 
+_DURATION_SCORE_THRESHOLDS: tuple[tuple[int, float], ...] = (
+    (15, 1.0),
+    (40, 0.9),
+    (90, 0.7),
+)
+
+
+def _compute_title_similarity(candidate_title: str, target_title: str) -> float:
+    """Compute best title similarity across raw, cleaned, and substring forms."""
+    clean_target = clean_track_title(target_title)
+    clean_cand = clean_track_title(candidate_title)
+
+    title_sim = max(
+        text_similarity(target_title, candidate_title),
+        text_similarity(clean_target, clean_cand),
+        text_similarity(clean_target, candidate_title),
+    )
+
+    norm_cand_title = normalize_text(candidate_title)
+    norm_target_title = normalize_text(clean_target)
+    if norm_target_title and norm_target_title in norm_cand_title:
+        title_sim = max(title_sim, 0.90)
+    return title_sim
+
+
+def _compute_artist_similarity(
+    candidate_artists: list[str],
+    target_artists: list[str],
+    norm_cand_title: str,
+) -> float:
+    """Compute best artist similarity across candidate artists and title fallback."""
+    if not target_artists:
+        return 0.5
+
+    artist_sim = 0.0
+    for ta in target_artists:
+        for ca in candidate_artists:
+            artist_sim = max(artist_sim, text_similarity(ta, ca))
+        norm_ta = normalize_text(ta)
+        if norm_ta and norm_ta in norm_cand_title:
+            artist_sim = max(artist_sim, 0.90)
+    return artist_sim
+
+
+def _compute_duration_score(target_duration_ms: int, candidate_duration_seconds: int) -> float:
+    """Score duration closeness between target (ms) and candidate (seconds)."""
+    if target_duration_ms <= 0 or candidate_duration_seconds <= 0:
+        return 1.0
+
+    delta = abs((target_duration_ms / 1000.0) - candidate_duration_seconds)
+    for max_delta, score in _DURATION_SCORE_THRESHOLDS:
+        if delta <= max_delta:
+            return score
+    return 0.4
+
+
 def score_candidate(
     candidate_title: str,
     candidate_artists: list[str],
@@ -117,59 +173,14 @@ def score_candidate(
     Returns:
         Confidence score between 0.0 and 1.0. Returns 0.0 if confidence is insufficient.
     """
-    clean_target = clean_track_title(target_title)
-    clean_cand = clean_track_title(candidate_title)
-
-    # Title similarity
-    title_sim = max(
-        text_similarity(target_title, candidate_title),
-        text_similarity(clean_target, clean_cand),
-        text_similarity(clean_target, candidate_title),
-    )
-
-    norm_cand_title = normalize_text(candidate_title)
-    norm_target_title = normalize_text(clean_target)
-
-    # In video results, title might be formatted as "Artist - Title"
-    if norm_target_title and norm_target_title in norm_cand_title:
-        title_sim = max(title_sim, 0.90)
-
-    # Artist similarity
-    artist_sim = 0.0
-    if target_artists:
-        for ta in target_artists:
-            norm_ta = normalize_text(ta)
-            for ca in candidate_artists:
-                artist_sim = max(artist_sim, text_similarity(ta, ca))
-            # Check if artist name appears inside candidate title string
-            if norm_ta and norm_ta in norm_cand_title:
-                artist_sim = max(artist_sim, 0.90)
-    else:
-        artist_sim = 0.5
-
-    # Strict rejection thresholds:
-    # If title does not match with at least 0.58 similarity, reject completely
+    title_sim = _compute_title_similarity(candidate_title, target_title)
     if title_sim < 0.58:
         return 0.0
 
-    # If target artists exist and none match above 0.30, reject completely
+    norm_cand_title = normalize_text(candidate_title)
+    artist_sim = _compute_artist_similarity(candidate_artists, target_artists, norm_cand_title)
     if target_artists and artist_sim < 0.30:
         return 0.0
 
-    # Duration comparison (if available)
-    dur_score = 1.0
-    if target_duration_ms > 0 and candidate_duration_seconds > 0:
-        target_sec = target_duration_ms / 1000.0
-        delta = abs(target_sec - candidate_duration_seconds)
-        if delta <= 15:
-            dur_score = 1.0
-        elif delta <= 40:
-            dur_score = 0.9
-        elif delta <= 90:
-            dur_score = 0.7
-        else:
-            dur_score = 0.4
-
-    # Weighted combined score
-    total_score = (title_sim * 0.55) + (artist_sim * 0.35) + (dur_score * 0.10)
-    return total_score
+    dur_score = _compute_duration_score(target_duration_ms, candidate_duration_seconds)
+    return (title_sim * 0.55) + (artist_sim * 0.35) + (dur_score * 0.10)

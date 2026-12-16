@@ -440,3 +440,41 @@ class TestLikedSongsMigration:
                 playlist_identifier=None,
                 liked_songs=False,
             )
+
+    @pytest.mark.asyncio
+    async def test_migrate_uploads_cover_when_supported_and_ignores_failure(
+        self, mock_sp: MagicMock, mock_yt: MagicMock
+    ) -> None:
+        source_pl = make_playlist(name="With Cover", tracks=[make_track("Song 1", "Artist 1")], source="YouTube Music")
+        source_pl.cover_url = "https://example.com/cover.jpg"
+        mock_yt.get_playlist.return_value = source_pl
+        mock_sp.search_track.return_value = "spotify:track:1"
+        mock_sp.get_existing_playlist.return_value = None
+        mock_sp.create_playlist.return_value = "sp_pl_1"
+        mock_sp.upload_cover_image.side_effect = RuntimeError("upload failed")
+
+        migrator = PlaylistMigrator(providers={"spotify": mock_sp, "ytmusic": mock_yt})
+        result = await migrator.migrate(source_id="ytmusic", target_id="spotify", playlist_identifier="yt_pl_1")
+
+        mock_sp.upload_cover_image.assert_called_once_with(
+            playlist_id="sp_pl_1",
+            image_url="https://example.com/cover.jpg",
+        )
+        assert result.migrated_count == 1
+
+    @pytest.mark.asyncio
+    async def test_migrate_skips_cover_upload_when_provider_lacks_support(
+        self, mock_sp: MagicMock, mock_yt: MagicMock
+    ) -> None:
+        source_pl = make_playlist(name="With Cover", tracks=[make_track("Song 1", "Artist 1")], source="Spotify")
+        source_pl.cover_url = "https://example.com/cover.jpg"
+        mock_sp.get_playlist.return_value = source_pl
+        mock_yt.search_track.return_value = "vid_1"
+        mock_yt.get_existing_playlist.return_value = None
+        mock_yt.create_playlist.return_value = "yt_pl_1"
+        del mock_yt.upload_cover_image
+
+        migrator = PlaylistMigrator(providers={"spotify": mock_sp, "ytmusic": mock_yt})
+        result = await migrator.migrate(source_id="spotify", target_id="ytmusic", playlist_identifier="sp_pl_1")
+
+        assert result.migrated_count == 1

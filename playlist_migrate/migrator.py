@@ -36,6 +36,153 @@ class PlaylistMigrator:
     # Main migration flow
     # ------------------------------------------------------------------
 
+    def _get_provider(self, provider_id: str, role: str) -> MusicProvider:
+        provider = self.providers.get(provider_id)
+        if not provider:
+            raise ProviderNotFoundError(f"{role} provider '{provider_id}' not found.")
+        return provider
+
+    @staticmethod
+    def _fetch_source(
+        source_provider: MusicProvider,
+        source_id: str,
+        target_id: str,
+        playlist_identifier: str | None,
+        liked_songs: bool,
+    ) -> tuple[Playlist, str]:
+        if liked_songs:
+            logger.info("Starting %s → %s Liked Songs migration", source_id, target_id)
+            return source_provider.get_liked_songs(), f"{source_id.title()} → {target_id.title()} (Liked Songs)"
+        if not playlist_identifier:
+            raise InvalidConfigurationError("Either playlist_identifier or liked_songs=True must be provided.")
+        logger.info("Starting %s → %s migration: %s", source_id, target_id, playlist_identifier)
+        return source_provider.get_playlist(playlist_identifier), f"{source_id.title()} → {target_id.title()}"
+
+    @staticmethod
+    def _collect_existing_keys(
+        existing_pl: Playlist | None, target_id: str
+    ) -> tuple[set[str], set[str], set[str]]:
+        existing_ids: set[str] = set()
+        existing_isrcs: set[str] = set()
+        existing_names: set[str] = set()
+        if not existing_pl:
+            return existing_ids, existing_isrcs, existing_names
+
+        for t in existing_pl.tracks:
+            native = t.spotify_id or t.video_id
+            if native:
+                if target_id == "spotify" and not native.startswith("spotify:track:"):
+                    native = f"spotify:track:{native}"
+                existing_ids.add(native)
+            if t.isrc:
+                existing_isrcs.add(t.isrc)
+            existing_names.add(f"{t.artist_name} - {t.title}".lower())
+        return existing_ids, existing_isrcs, existing_names
+
+    @classmethod
+    def _filter_new_tracks(
+        cls,
+        tracks: list[Track],
+        track_ids: list[str],
+        existing_pl: Playlist | None,
+        target_id: str,
+    ) -> tuple[list[str], int]:
+        existing_ids, existing_isrcs, existing_names = cls._collect_existing_keys(existing_pl, target_id)
+        new_ids: list[str] = []
+        for track, tid in zip(tracks, track_ids, strict=False):
+            name_key = f"{track.artist_name} - {track.title}".lower()
+            is_duplicate = (
+                not tid
+                or tid in existing_ids
+                or (track.isrc is not None and track.isrc in existing_isrcs)
+                or name_key in existing_names
+            )
+            if is_duplicate:
+                continue
+            new_ids.append(tid)
+            existing_ids.add(tid)
+            if track.isrc:
+                existing_isrcs.add(track.isrc)
+            existing_names.add(name_key)
+
+        total_found = sum(1 for u in track_ids if u)
+        return new_ids, total_found - len(new_ids)
+
+    @classmethod
+    def _migrate_liked_songs(
+        cls,
+        target_provider: MusicProvider,
+        target_id: str,
+        source: Playlist,
+        track_ids: list[str],
+    ) -> tuple[str, int, int]:
+        dest_playlist_id = "liked_songs" if target_id == "spotify" else "LM"
+        try:
+            existing_pl = target_provider.get_liked_songs()
+        except Exception as err:
+            logger.warning("Could not fetch target liked songs for duplicate detection: %s", err)
+            existing_pl = None
+
+        if existing_pl:
+            print(f"    Checking existing {target_id.title()} Liked Songs for duplicates...")
+
+        new_ids, skipped_count = cls._filter_new_tracks(source.tracks, track_ids, existing_pl, target_id)
+        if skipped_count:
+            print(f"⏩ Skipping {skipped_count} track(s) already liked.")
+        if new_ids:
+            print(f"❤️  Liking / Saving {len(new_ids)} track(s) in {target_id.title()} library...")
+            target_provider.add_liked_songs(track_ids=new_ids)
+        return dest_playlist_id, len(new_ids), skipped_count
+
+    def _migrate_playlist(
+        self,
+        target_provider: MusicProvider,
+        target_id: str,
+        dest_name: str,
+        source: Playlist,
+        track_ids: list[str],
+        sync: bool,
+    ) -> tuple[str, int, int]:
+        dest_playlist_id, existing_pl = self._resolve_playlist(target_provider, dest_name, source, target_id)
+        if sync:
+            print("\n🔄 Sync mode: Replacing target playlist contents to match exactly...")
+            valid_ids = [tid for tid in track_ids if tid]
+            target_provider.clear_playlist(dest_playlist_id)
+            if valid_ids:
+                target_provider.add_tracks(playlist_id=dest_playlist_id, track_ids=valid_ids)
+            migrated_count, skipped_count = len(valid_ids), 0
+        else:
+            if existing_pl:
+                print("    Adding missing tracks only.")
+            new_ids, skipped_count = self._filter_new_tracks(source.tracks, track_ids, existing_pl, target_id)
+            if skipped_count:
+                print(f"⏩ Skipping {skipped_count} track(s) already in the playlist.")
+            if new_ids:
+                print(f"🚀 Adding {len(new_ids)} new track(s) to {target_id.title()}...")
+                target_provider.add_tracks(playlist_id=dest_playlist_id, track_ids=new_ids)
+            migrated_count = len(new_ids)
+
+        self._upload_cover_if_supported(target_provider, target_id, dest_playlist_id, source.cover_url)
+        return dest_playlist_id, migrated_count, skipped_count
+
+    @staticmethod
+    def _upload_cover_if_supported(
+        target_provider: MusicProvider,
+        target_id: str,
+        dest_playlist_id: str,
+        cover_url: str | None,
+    ) -> None:
+        if not cover_url:
+            return
+        if not hasattr(target_provider, "upload_cover_image"):
+            print(f"⚠️  Note: {target_id.title()} does not support custom playlist cover uploads via API.")
+            return
+        print(f"🖼️  Uploading playlist cover image to {target_id.title()}...")
+        try:
+            target_provider.upload_cover_image(playlist_id=dest_playlist_id, image_url=cover_url)
+        except Exception as err:
+            logger.warning("Failed to upload cover: %s", err)
+
     async def migrate(
         self,
         source_id: str,
@@ -45,37 +192,15 @@ class PlaylistMigrator:
         sync: bool = False,
         liked_songs: bool = False,
     ) -> MigrationResult:
-        """Migrate a playlist or liked songs library from a source provider to a target provider.
-
-        Args:
-            source_id: Provider ID of the source platform (e.g. 'spotify').
-            target_id: Provider ID of the target platform (e.g. 'ytmusic').
-            playlist_identifier: Native playlist ID on the source platform (required if liked_songs=False).
-            target_name: Override the destination playlist name.
-            sync: If True, replace the target playlist contents to match exactly.
-                  Otherwise, just add missing tracks (idempotent).
-            liked_songs: If True, migrate the user's liked/favorited songs library.
-        """
+        """Migrate a playlist or liked songs library from a source provider to a target provider."""
         if not liked_songs and not playlist_identifier:
             raise InvalidConfigurationError("Either playlist_identifier or liked_songs=True must be provided.")
 
-        source_provider = self.providers.get(source_id)
-        target_provider = self.providers.get(target_id)
-
-        if not source_provider:
-            raise ProviderNotFoundError(f"Source provider '{source_id}' not found.")
-        if not target_provider:
-            raise ProviderNotFoundError(f"Target provider '{target_id}' not found.")
-
-        if liked_songs:
-            logger.info("Starting %s → %s Liked Songs migration", source_id, target_id)
-            source: Playlist = source_provider.get_liked_songs()
-            direction_label = f"{source_id.title()} → {target_id.title()} (Liked Songs)"
-        else:
-            logger.info("Starting %s → %s migration: %s", source_id, target_id, playlist_identifier)
-            source = source_provider.get_playlist(playlist_identifier)  # type: ignore[arg-type]
-            direction_label = f"{source_id.title()} → {target_id.title()}"
-
+        source_provider = self._get_provider(source_id, "Source")
+        target_provider = self._get_provider(target_id, "Target")
+        source, direction_label = self._fetch_source(
+            source_provider, source_id, target_id, playlist_identifier, liked_songs
+        )
         dest_name = target_name or source.name
 
         if not source.tracks:
@@ -86,127 +211,13 @@ class PlaylistMigrator:
         track_ids, failed = await self._search_tracks(target_provider, tracks=source.tracks)
 
         if liked_songs and target_name is None:
-            # Native Liked Songs sync / save into library
-            dest_playlist_id = "liked_songs" if target_id == "spotify" else "LM"
-            try:
-                existing_pl = target_provider.get_liked_songs()
-            except Exception as err:
-                logger.warning("Could not fetch target liked songs for duplicate detection: %s", err)
-                existing_pl = None
-
-            existing_ids = set()
-            existing_isrcs = set()
-            existing_names = set()
-
-            if existing_pl:
-                print(f"    Checking existing {target_id.title()} Liked Songs for duplicates...")
-                for t in existing_pl.tracks:
-                    native = getattr(t, "spotify_id", None) or getattr(t, "video_id", None)
-                    if native:
-                        if target_id == "spotify" and not native.startswith("spotify:track:"):
-                            native = f"spotify:track:{native}"
-                        existing_ids.add(native)
-
-                    if t.isrc:
-                        existing_isrcs.add(t.isrc)
-                    existing_names.add(f"{t.artist_name} - {t.title}".lower())
-
-            new_ids = []
-            for track, tid in zip(source.tracks, track_ids, strict=False):
-                if not tid:
-                    continue
-                if tid in existing_ids:
-                    continue
-                if track.isrc and track.isrc in existing_isrcs:
-                    continue
-                name_key = f"{track.artist_name} - {track.title}".lower()
-                if name_key in existing_names:
-                    continue
-
-                new_ids.append(tid)
-                existing_ids.add(tid)
-                if track.isrc:
-                    existing_isrcs.add(track.isrc)
-                existing_names.add(name_key)
-
-            total_found = sum(1 for u in track_ids if u)
-            skipped_count = total_found - len(new_ids)
-
-            if skipped_count:
-                print(f"⏩ Skipping {skipped_count} track(s) already liked.")
-
-            if new_ids:
-                print(f"❤️  Liking / Saving {len(new_ids)} track(s) in {target_id.title()} library...")
-                target_provider.add_liked_songs(track_ids=new_ids)
-            migrated_count = len(new_ids)
+            dest_playlist_id, migrated_count, skipped_count = self._migrate_liked_songs(
+                target_provider, target_id, source, track_ids
+            )
         else:
-            dest_playlist_id, existing_pl = self._resolve_playlist(target_provider, dest_name, source, target_id)
-
-            if sync:
-                print("\n🔄 Sync mode: Replacing target playlist contents to match exactly...")
-                valid_ids = [tid for tid in track_ids if tid]
-                target_provider.clear_playlist(dest_playlist_id)
-                if valid_ids:
-                    target_provider.add_tracks(playlist_id=dest_playlist_id, track_ids=valid_ids)
-                skipped_count = 0
-                migrated_count = len(valid_ids)
-            else:
-                existing_ids = set()
-                existing_isrcs = set()
-                existing_names = set()
-
-                if existing_pl:
-                    print("    Adding missing tracks only.")
-                    for t in existing_pl.tracks:
-                        native = getattr(t, "spotify_id", None) or getattr(t, "video_id", None)
-                        if native:
-                            if target_id == "spotify" and not native.startswith("spotify:track:"):
-                                native = f"spotify:track:{native}"
-                            existing_ids.add(native)
-
-                        if t.isrc:
-                            existing_isrcs.add(t.isrc)
-                        existing_names.add(f"{t.artist_name} - {t.title}".lower())
-
-                new_ids = []
-                for track, tid in zip(source.tracks, track_ids, strict=False):
-                    if not tid:
-                        continue
-                    if tid in existing_ids:
-                        continue
-                    if track.isrc and track.isrc in existing_isrcs:
-                        continue
-                    name_key = f"{track.artist_name} - {track.title}".lower()
-                    if name_key in existing_names:
-                        continue
-
-                    new_ids.append(tid)
-                    existing_ids.add(tid)
-                    if track.isrc:
-                        existing_isrcs.add(track.isrc)
-                    existing_names.add(name_key)
-
-                total_found = sum(1 for u in track_ids if u)
-                skipped_count = total_found - len(new_ids)
-
-                if skipped_count:
-                    print(f"⏩ Skipping {skipped_count} track(s) already in the playlist.")
-
-                if new_ids:
-                    print(f"🚀 Adding {len(new_ids)} new track(s) to {target_id.title()}...")
-                    target_provider.add_tracks(playlist_id=dest_playlist_id, track_ids=new_ids)
-                migrated_count = len(new_ids)
-
-            # Upload cover image if supported by the provider
-            if source.cover_url:
-                if hasattr(target_provider, "upload_cover_image"):
-                    print(f"🖼️  Uploading playlist cover image to {target_id.title()}...")
-                    try:
-                        target_provider.upload_cover_image(playlist_id=dest_playlist_id, image_url=source.cover_url)
-                    except Exception as err:
-                        logger.warning("Failed to upload cover: %s", err)
-                else:
-                    print(f"⚠️  Note: {target_id.title()} does not support custom playlist cover uploads via API.")
+            dest_playlist_id, migrated_count, skipped_count = self._migrate_playlist(
+                target_provider, target_id, dest_name, source, track_ids, sync
+            )
 
         result = MigrationResult(
             playlist_name=dest_name,
